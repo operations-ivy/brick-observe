@@ -100,6 +100,10 @@ def test_kafka_config():
     assert lan["ssl.ca.location"] == "/ca.crt"
 
 
+class _Stop(Exception):
+    """Ends the test's loop: consume() never stops on its own."""
+
+
 class FakeMessage:
     def __init__(self, value, error=None, offset=0):
         self._value, self._error, self._offset = value, error, offset
@@ -143,7 +147,7 @@ def kafka(monkeypatch):
 
         def poll(self, timeout):
             if not state.messages:
-                raise StopIteration  # ends the test's loop; consume() never stops on its own
+                raise _Stop
             return state.messages.pop(0)
 
         def close(self):
@@ -175,7 +179,7 @@ def test_consume_yields_matches_and_skips_the_rest(kafka):
     ]
     subs = notify.subscriptions([{"kinds": ["cluster.*"], "action": "alarm"}])
     got = []
-    with pytest.raises(RuntimeError):  # StopIteration inside a generator
+    with pytest.raises(_Stop):
         for e, sub in notify.consume({"bootstrap.servers": "k:9092"}, subs, group="brick-panel"):
             got.append((e, sub.action))
     assert got == [(wanted, "alarm")]
@@ -187,7 +191,12 @@ def test_consume_yields_matches_and_skips_the_rest(kafka):
 
 def test_consume_needs_a_group(kafka):
     with pytest.raises(ValueError):
-        next(notify.consume({"bootstrap.servers": "k:9092"}, []))
+        notify.consume({"bootstrap.servers": "k:9092"}, [])
+
+
+def test_consumer_settings():
+    settings = notify.consumer_settings({"group.id": "board"}, from_beginning=True)
+    assert settings == {"group.id": "board", "auto.offset.reset": "earliest"}
 
 
 def test_events_need_only_the_standard_library():

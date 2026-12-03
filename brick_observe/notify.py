@@ -37,8 +37,8 @@ import json
 import re
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field, fields
+from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from typing import Any
 
@@ -49,6 +49,7 @@ log = structlog.get_logger(__name__)
 TOPIC = "notifications"
 VERSION = 1
 SEVERITIES = ("info", "warning", "critical")
+_RANK = {severity: rank for rank, severity in enumerate(SEVERITIES)}
 STATES = ("firing", "resolved")
 
 # Dotted, lowercase, most general first: cluster.node.down, home.camera.battery-low.
@@ -62,7 +63,7 @@ class InvalidEvent(ValueError):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,7 +86,8 @@ class Event:
 
     def __post_init__(self) -> None:
         for name in _REQUIRED:
-            if not isinstance(getattr(self, name), str) or not getattr(self, name):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
                 raise InvalidEvent(f"{name} must be a non-empty string")
         if not _KIND.fullmatch(self.kind):
             raise InvalidEvent(f"kind {self.kind!r} is not dotted lowercase (cluster.node.down)")
@@ -124,8 +126,11 @@ class Event:
         try:
             data = json.loads(raw)
         except (ValueError, TypeError) as e:
-            raise InvalidEvent(f"not JSON: {e}") from None
+            raise InvalidEvent(f"not JSON: {e}") from e
         return cls.from_dict(data)
+
+
+_LISTS = {"kinds", "sources", "states"}
 
 
 @dataclass(frozen=True)
@@ -148,35 +153,34 @@ class Subscription:
         if not self.kinds:
             raise ValueError("kinds is empty: it would match nothing")
 
+    @classmethod
+    def from_dict(cls, rule: Mapping[str, Any], index: int = 0) -> Subscription:
+        """One rule from a consumer's config. A misspelt key is an error, not a
+        rule that silently matches more than meant; a lone string does for a
+        one-item list."""
+        if not isinstance(rule, Mapping):
+            raise ValueError(f"subscription {index} is not a mapping")
+        known = {f.name for f in fields(cls)}
+        if unknown := set(rule) - known:
+            raise ValueError(f"subscription {index}: unknown keys {sorted(unknown)}")
+        values = dict(rule)
+        for name in _LISTS & values.keys():
+            value = values[name]
+            values[name] = (value,) if isinstance(value, str) else tuple(value)
+        return cls(**values)
+
     def matches(self, event: Event) -> bool:
         return (
-            SEVERITIES.index(event.severity) >= SEVERITIES.index(self.min_severity)
+            _RANK[event.severity] >= _RANK[self.min_severity]
             and any(fnmatchcase(event.kind, pattern) for pattern in self.kinds)
             and (not self.sources or event.source in self.sources)
             and (not self.states or event.state in self.states)
         )
 
 
-_RULE_KEYS = {"kinds", "min_severity", "sources", "states", "action"}
-
-
 def subscriptions(rules: Iterable[Mapping[str, Any]]) -> list[Subscription]:
-    """A consumer's rules from its config (a list of mappings). A misspelt
-    key is an error, not a rule that silently matches more than meant."""
-    out = []
-    for i, rule in enumerate(rules):
-        if not isinstance(rule, Mapping):
-            raise ValueError(f"subscription {i} is not a mapping")
-        if unknown := set(rule) - _RULE_KEYS:
-            raise ValueError(f"subscription {i}: unknown keys {sorted(unknown)}")
-        lists = {}
-        for name in ("kinds", "sources", "states"):
-            if name in rule:
-                value = rule[name]
-                lists[name] = (value,) if isinstance(value, str) else tuple(value)
-        scalars = {name: rule[name] for name in ("min_severity", "action") if name in rule}
-        out.append(Subscription(**lists, **scalars))
-    return out
+    """A consumer's rules from its config (a list of mappings)."""
+    return [Subscription.from_dict(rule, i) for i, rule in enumerate(rules)]
 
 
 def match(subs: Iterable[Subscription], event: Event) -> Subscription | None:
@@ -222,15 +226,16 @@ class Producer:
             log.warning("notification not delivered", error=str(error))
 
     def close(self) -> int:
-        """Deliver what's queued; returns how many are still undelivered."""
-        return self._producer.flush(self.timeout)
+        """Deliver what's queued; returns (and logs) how many are still undelivered."""
+        if left := self._producer.flush(self.timeout):
+            log.warning("notifications left undelivered", count=left)
+        return left
 
     def __enter__(self) -> Producer:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if left := self.close():
-            log.warning("notifications left undelivered", count=left)
+        self.close()
 
 
 def consume(config: Mapping[str, str], subs: Iterable[Subscription], *, group: str | None = None,
@@ -240,16 +245,27 @@ def consume(config: Mapping[str, str], subs: Iterable[Subscription], *, group: s
     matched, forever. `group` (default: the config's group.id) keeps this
     consumer's place across restarts; a new group starts at the newest event
     unless `from_beginning`. Messages that aren't valid events are logged and
-    skipped."""
-    from confluent_kafka import Consumer as KafkaConsumer
+    skipped. A missing group is an error here, at the call."""
+    settings = consumer_settings(config, group=group, from_beginning=from_beginning)
+    return _consume(settings, list(subs), topic, poll)
 
-    subs = list(subs)
+
+def consumer_settings(config: Mapping[str, str], *, group: str | None = None,
+                      from_beginning: bool = False) -> dict[str, str]:
+    """librdkafka's consumer settings: the config, the group, where a new group starts."""
     settings = dict(config)
     if group:
         settings["group.id"] = group
     if "group.id" not in settings:
         raise ValueError("a consumer needs a group: pass group= or group.id")
     settings.setdefault("auto.offset.reset", "earliest" if from_beginning else "latest")
+    return settings
+
+
+def _consume(settings: dict[str, str], subs: list[Subscription], topic: str,
+             poll: float) -> Iterator[tuple[Event, Subscription]]:
+    from confluent_kafka import Consumer as KafkaConsumer
+
     consumer = KafkaConsumer(settings)
     consumer.subscribe([topic])
     try:
