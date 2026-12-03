@@ -65,12 +65,19 @@ def kebab(name: str) -> str:
 
 
 def to_event(alert: Mapping[str, Any], link: str = "") -> notify.Event | None:
-    """One webhook alert as a bus event, or None for Alertmanager's plumbing."""
+    """One webhook alert as a bus event, or None for Alertmanager's plumbing.
+    ValueError if it isn't shaped like one."""
+    if not isinstance(alert, Mapping):
+        raise ValueError("an alert is a JSON object")
     labels = alert.get("labels") or {}
+    if not isinstance(labels, Mapping):
+        raise ValueError("an alert's labels are a JSON object")
     name = labels.get("alertname", "")
     if not name or name in IGNORED:
         return None
     annotations = alert.get("annotations") or {}
+    if not isinstance(annotations, Mapping):
+        raise ValueError("an alert's annotations are a JSON object")
     resolved = alert.get("status") == "resolved"
     text = (annotations.get("summary") or annotations.get("description") or name).strip()
     subject = next((labels[label] for label in WHERE if labels.get(label)), name)
@@ -82,7 +89,7 @@ def to_event(alert: Mapping[str, Any], link: str = "") -> notify.Event | None:
         kind=f"cluster.alert.{kebab(name)}",
         severity=SEVERITIES.get(labels.get("severity", ""), "info"),
         subject=subject,
-        text=text.splitlines()[0][:TEXT_LIMIT] if text else name,
+        text=text.splitlines()[0][:TEXT_LIMIT],
         state="resolved" if resolved else "firing",
         link=link,
         key=f"{SOURCE}:{fingerprint}",
@@ -104,6 +111,8 @@ class Bridge:
 
     def handle(self, payload: Mapping[str, Any]) -> dict[str, int]:
         """Counts by result: sent, unchanged, ignored. Raises Undelivered."""
+        if not isinstance(payload, Mapping):
+            raise ValueError("the payload is a JSON object")
         alerts = payload.get("alerts")
         if not isinstance(alerts, list):
             raise ValueError("no alerts list in the payload")
@@ -164,7 +173,7 @@ def handler(bridge: Bridge, counter: Any = None) -> type[BaseHTTPRequestHandler]
                 length = int(self.headers.get("Content-Length") or 0)
                 payload = json.loads(self.rfile.read(length))
                 counts = bridge.handle(payload)
-            except (ValueError, AttributeError) as e:
+            except ValueError as e:  # JSONDecodeError included
                 log.warning("not an Alertmanager payload", error=str(e))
                 self._answer(400, b"not an Alertmanager webhook payload\n", "text/plain")
                 return

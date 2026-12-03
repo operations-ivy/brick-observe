@@ -78,8 +78,8 @@ def test_plumbing_is_ignored(labels):
 def test_only_changes_go_out():
     producer = FakeProducer()
     bridge = Bridge(producer)
-    assert bridge.handle({"alerts": [alert(), alert(name="Watchdog", fingerprint="w")]}) == \
-        {"sent": 1, "unchanged": 0, "ignored": 1}
+    first = bridge.handle({"alerts": [alert(), alert(name="Watchdog", fingerprint="w")]})
+    assert first == {"sent": 1, "unchanged": 0, "ignored": 1}
     assert bridge.handle({"alerts": [alert()]})["unchanged"] == 1          # Alertmanager's repeat
     assert bridge.handle({"alerts": [alert(severity="critical")]})["sent"] == 1  # escalated
     assert bridge.handle({"alerts": [alert(status="resolved")]})["sent"] == 1
@@ -96,9 +96,10 @@ def test_undelivered_is_not_remembered(producer):
     assert bridge.handle({"alerts": [alert()]})["sent"] == 1  # Alertmanager's retry goes out
 
 
-def test_bad_payload():
+@pytest.mark.parametrize("payload", [{"nope": 1}, [1], {"alerts": [1]}, {"alerts": [{"labels": [1]}]}])
+def test_bad_payload(payload):
     with pytest.raises(ValueError):
-        Bridge(FakeProducer()).handle({"nope": 1})
+        Bridge(FakeProducer()).handle(payload)
 
 
 @pytest.fixture
@@ -127,6 +128,7 @@ def test_http(server):
     assert status == 200 and json.loads(body)["sent"] == 1
     assert producer.sent[0].kind == "cluster.alert.kube-pod-crash-looping"
     assert post(f"{base}/alertmanager", b"not json")[0] == 400
+    assert post(f"{base}/alertmanager", b"[1, 2]")[0] == 400
     assert post(f"{base}/elsewhere", b"{}")[0] == 404
     producer.left = 1
     assert post(f"{base}/alertmanager", json.dumps({"alerts": [alert(fingerprint="f2")]}).encode())[0] == 503
