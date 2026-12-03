@@ -3,6 +3,17 @@
 Semantic versioning: a metric or log field renamed or removed is a major
 version (dashboards and alerts depend on them).
 
+## 0.2.0
+
+- `brick_observe.notify`: the notification bus (brick-k8s-config#46). `Event`,
+  one small JSON event on Kafka's `notifications` topic (source, kind,
+  severity, state, subject, text, link, key, id, time, `v`), validated, with
+  unknown fields ignored; `subscriptions()` and `match()`, a consumer's rules
+  (globs on kind, a minimum severity, sources, states, an action);
+  `Producer` and `consume()` over confluent-kafka (the new `kafka` extra),
+  and `kafka_config()` for the cluster's plain and LAN listeners. The event
+  and the matching need only the standard library.
+
 ## 0.1.1
 
 - `brick_observe.flask.instrument()` silences Flask's start-up banner, which

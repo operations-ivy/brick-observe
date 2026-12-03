@@ -80,6 +80,65 @@ Pushgateway's `pushadd` keeps the old value), so
 - `job()`: the whole run is one span (an error span if it failed), flushed
   before the pod exits.
 
+## Notifications
+
+`brick_observe.notify` is the notification bus (brick-k8s-config#46): every
+alert and notification in the homelab as one small JSON event on Kafka's
+`notifications` topic. Producers write; any device, service or app reads with
+its own consumer group and picks the events it cares about.
+
+```python
+from brick_observe import notify
+
+config = notify.kafka_config("kafka-kafka-bootstrap.brick-kafka.svc:9092")
+event = notify.Event(source="brick-status", kind="host.down", severity="critical",
+                     subject="brick666", text="brick666 has not answered for 5 minutes")
+with notify.Producer(config) as producer:
+    producer.send(event)
+    producer.send(event.resolved("brick666 is back"))   # later: same key
+```
+
+| Field | Meaning |
+| --- | --- |
+| `source` | who produced it: `alertmanager`, `brick-status`, ... |
+| `kind` | dotted lowercase, most general first: `cluster.node.down` |
+| `severity` | `info`, `warning` or `critical` |
+| `state` | `firing` (default) or `resolved` |
+| `subject` | what it's about: a host, a pod, a camera |
+| `text` | one short sentence |
+| `link` | optional URL |
+| `key` | de-duplication key and Kafka message key; default `source:kind:subject` |
+| `id`, `time`, `v` | a UUID, RFC 3339 UTC, the schema version (1) |
+
+No addresses, tokens or personal data in events. A consumer ignores fields it
+doesn't know, so new fields aren't a breaking change; removing or renaming one
+is.
+
+A consumer's rules are its own config; the first that matches wins:
+
+```yaml
+subscriptions:
+  - kinds: ["cluster.*"]          # globs on kind
+    min_severity: critical
+    action: alarm                 # the consumer's own word
+  - kinds: ["home.camera.*"]
+    min_severity: warning
+    sources: [home-assistant]     # optional; so is states: [firing]
+    action: chime
+```
+
+```python
+subs = notify.subscriptions(settings["subscriptions"])
+for event, sub in notify.consume(config, subs, group="brick-panel"):
+    play(sub.action, event)
+```
+
+Off the cluster, pass `user`, `password` and `ca_file` to `kafka_config()`
+for the LAN listener (TLS, SCRAM-SHA-512; a KafkaUser in brick-k8s-config's
+`kafka/`). `Producer` and `consume()` need the `kafka` extra (or Debian's
+`python3-confluent-kafka`); `Event`, `subscriptions()` and `match()` need only
+the standard library.
+
 ## Install
 
 ```toml
@@ -87,7 +146,7 @@ Pushgateway's `pushadd` keeps the old value), so
 brick-observe = { git = "https://github.com/operations-ivy/brick-observe.git", tag = "v0.1.0", extras = ["flask", "requests"] }
 ```
 
-Extras: `metrics`, `tracing`, `flask`, `requests`, `all`. The core needs only
+Extras: `metrics`, `tracing`, `flask`, `requests`, `kafka`, `all`. The core needs only
 structlog: a host app on Debian's system Python (brick-status, the LCARS panel,
 brick69's daemons) installs `python3-structlog` from apt and gets the same
 logs and a `span()` that does nothing.
