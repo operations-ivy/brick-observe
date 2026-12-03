@@ -1,0 +1,14 @@
+# Prometheus scrapes notify-bridge's /metrics (brick-observe's standard metrics plus its own).
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: notify-bridge
+  namespace: notify
+spec:
+  selector:
+    matchLabels:
+      app: notify-bridge
+  podMetricsEndpoints:
+  - port: http
+    path: /metrics
+    interval: 30s

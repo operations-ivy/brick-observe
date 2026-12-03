@@ -139,6 +139,18 @@ for the LAN listener (TLS, SCRAM-SHA-512; a KafkaUser in brick-k8s-config's
 `python3-confluent-kafka`); `Event`, `subscriptions()` and `match()` need only
 the standard library.
 
+### The Alertmanager bridge
+
+`python -m brick_observe.alertmanager` (the `whitepatrick/notify-bridge`
+image, deployed from `k8s_config/` into namespace `notify`) is Alertmanager's
+webhook receiver: each alert goes on the bus as `cluster.alert.<alertname in
+kebab case>` from source `alertmanager`, with its `severity` label (critical,
+warning, else info), the first of its node, instance, pod, workload, job or
+namespace labels as subject, its summary as text, and `alertmanager:<fingerprint>`
+as key. Repeats are dropped (only a change of state or severity goes out), and
+it answers 503 while Kafka can't take events, so Alertmanager retries.
+Settings: `KAFKA_BOOTSTRAP`, `PORT` (8080), `LINK`.
+
 ## Install
 
 ```toml

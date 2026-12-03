@@ -1,0 +1,86 @@
+# Alertmanager's webhook receiver: each alert, firing and resolved, onto
+# Kafka's notifications topic (brick_observe.alertmanager). Stateless: one
+# pod; while it's away Alertmanager keeps retrying. Kafka through the
+# cluster's plain listener.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notify-bridge
+  namespace: notify
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: notify-bridge
+  template:
+    metadata:
+      labels:
+        app: notify-bridge
+    spec:
+      # Stateless: bricktop first (the amd64 i9, tainted chuck.io/amd64), then
+      # off brick2000; soft, so the Pis take it if bricktop is down.
+      tolerations:
+      - {key: chuck.io/amd64, operator: Exists, effect: NoSchedule}
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - {key: kubernetes.io/arch, operator: In, values: [amd64]}
+          - weight: 50
+            preference:
+              matchExpressions:
+              - {key: chuck.io/storage-node, operator: NotIn, values: ["true"]}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: bridge
+        image: whitepatrick/notify-bridge
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: LOG_FORMAT
+          value: "json"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: "http://otel-collector-opentelemetry-collector.monitoring.svc.cluster.local:4317"
+        - name: KAFKA_BOOTSTRAP
+          value: "kafka-kafka-bootstrap.brick-kafka.svc:9092"
+        - name: LINK
+          value: "https://prometheus.brick.nozdormu.cloud/alerts"
+        readinessProbe:
+          httpGet: {path: /health, port: http}
+          periodSeconds: 10
+        livenessProbe:
+          httpGet: {path: /health, port: http}
+          periodSeconds: 30
+        resources:
+          requests:
+            cpu: 10m
+            memory: 48Mi
+          limits:
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]

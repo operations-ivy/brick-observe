@@ -3,6 +3,16 @@
 Semantic versioning: a metric or log field renamed or removed is a major
 version (dashboards and alerts depend on them).
 
+## 0.3.0
+
+- `brick_observe.alertmanager`: the notification bus' Alertmanager bridge
+  (brick-k8s-config#46). A webhook receiver (`/alertmanager`) that puts each
+  alert on the `notifications` topic as `cluster.alert.<name>`, firing and
+  resolved, only when its state or severity changes; 503 when Kafka doesn't
+  take the events, so Alertmanager retries. Image `whitepatrick/notify-bridge`
+  (`Dockerfile`), deployed from `k8s_config/` (namespace `notify`).
+- `notify.Producer.flush()`, and `Producer.failed`: deliveries Kafka refused.
+
 ## 0.2.0
 
 - `brick_observe.notify`: the notification bus (brick-k8s-config#46). `Event`,

@@ -168,6 +168,14 @@ def test_producer_sends_keyed_json(kafka):
     assert Event.from_json(value) == e
 
 
+def test_producer_counts_failed_deliveries(kafka):
+    producer = notify.Producer({"bootstrap.servers": "k:9092"})
+    producer._delivered("broker refused", None)
+    producer._delivered(None, None)
+    assert producer.failed == 1
+    assert producer.flush(1) == 0
+
+
 def test_consume_yields_matches_and_skips_the_rest(kafka):
     wanted = event(kind="cluster.node.down")
     kafka.messages = [
