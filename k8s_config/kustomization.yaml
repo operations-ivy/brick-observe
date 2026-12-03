@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The notification bus' services (brick-k8s-config#46), deployed by Argo CD
+# (brick-k8s-config's argocd/apps/notify.yaml), which renders this directory
+# with Kustomize. The workload names the bare image; its tag is stamped from
+# `images:` below, so a release bumps one line here plus the version in
+# pyproject.toml. Jenkins' build-branches builds a newTag Docker Hub doesn't
+# have from a release/* branch. List every manifest: Argo prunes the rest.
+
+resources:
+  - namespace.yaml
+  - bridge-deployment.yaml
+  - bridge-service.yaml
+  - podmonitor.yaml
+
+images:
+  - name: whitepatrick/notify-bridge
+    newTag: 0.3.0

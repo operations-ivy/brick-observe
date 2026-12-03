@@ -213,6 +213,7 @@ class Producer:
         from confluent_kafka import Producer as KafkaProducer
 
         self.topic, self.timeout = topic, timeout
+        self.failed = 0  # deliveries Kafka refused or that timed out, since the start
         self._producer = KafkaProducer(dict(config))
 
     def send(self, event: Event) -> None:
@@ -220,14 +221,19 @@ class Producer:
                                on_delivery=self._delivered)
         self._producer.poll(0)
 
-    @staticmethod
-    def _delivered(error: Any, message: Any) -> None:
+    def _delivered(self, error: Any, message: Any) -> None:
         if error is not None:
+            self.failed += 1
             log.warning("notification not delivered", error=str(error))
+
+    def flush(self, timeout: float | None = None) -> int:
+        """Wait for what's queued to be delivered (or fail); returns how many
+        are still undelivered after `timeout` (default: the producer's)."""
+        return self._producer.flush(self.timeout if timeout is None else timeout)
 
     def close(self) -> int:
         """Deliver what's queued; returns (and logs) how many are still undelivered."""
-        if left := self._producer.flush(self.timeout):
+        if left := self.flush():
             log.warning("notifications left undelivered", count=left)
         return left
 
