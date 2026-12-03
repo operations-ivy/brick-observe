@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "brick-observe"
-version = "0.1.1"
+version = "0.2.0"
 description = "Logs, metrics and traces the same way in every brick homelab service: one init() call"
 authors = ["Patrick White <whitep@alumni.vcu.edu>"]
 license = "Apache-2.0"
@@ -20,8 +20,12 @@ opentelemetry-instrumentation-flask = { version = ">=0.51b0", optional = true }
 opentelemetry-instrumentation-requests = { version = ">=0.51b0", optional = true }
 flask = { version = ">=3.0", optional = true }
 requests = { version = ">=2.31", optional = true }
+# The notification bus' producer and consumer (brick_observe.notify); Debian's
+# python3-confluent-kafka does for a host app.
+confluent-kafka = { version = ">=2.3", optional = true }
 
 [tool.poetry.extras]
+kafka = ["confluent-kafka"]
 metrics = ["prometheus-client"]
 tracing = ["opentelemetry-api", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-grpc"]
 flask = ["flask", "prometheus-client", "opentelemetry-api", "opentelemetry-sdk",
@@ -29,7 +33,8 @@ flask = ["flask", "prometheus-client", "opentelemetry-api", "opentelemetry-sdk",
 requests = ["requests", "prometheus-client", "opentelemetry-api", "opentelemetry-sdk",
             "opentelemetry-exporter-otlp-proto-grpc", "opentelemetry-instrumentation-requests"]
 all = ["prometheus-client", "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-grpc",
-       "opentelemetry-instrumentation-flask", "opentelemetry-instrumentation-requests", "flask", "requests"]
+       "opentelemetry-instrumentation-flask", "opentelemetry-instrumentation-requests", "flask", "requests",
+       "confluent-kafka"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.3.5"
