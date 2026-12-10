@@ -224,16 +224,9 @@ def am_alert(name, fingerprint, state="active"):
 def serve_json(monkeypatch, body):
     seen = []
 
-    class Resp(io.BytesIO):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
     def urlopen(url, timeout):
         seen.append(url)
-        return Resp(json.dumps(body).encode())
+        return io.BytesIO(json.dumps(body).encode())
     monkeypatch.setattr(alertmanager.urllib.request, "urlopen", urlopen)
     return seen
 

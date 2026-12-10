@@ -199,8 +199,8 @@ def active_keys(url: str, timeout: float = 10.0) -> set[str] | None:
         raise ValueError("Alertmanager's alerts aren't a list")
     if not any((a.get("labels") or {}).get("alertname") == ALWAYS_FIRING for a in alerts):
         return None
-    return {f"{SOURCE}:{a['fingerprint']}" for a in alerts
-            if (a.get("status") or {}).get("state") != "suppressed" and a.get("fingerprint")}
+    return {f"{SOURCE}:{fingerprint}" for a in alerts
+            if (a.get("status") or {}).get("state") != "suppressed" and (fingerprint := a.get("fingerprint"))}
 
 
 def firing_on_bus(config: Mapping[str, str], topic: str = notify.TOPIC,
@@ -214,7 +214,7 @@ def firing_on_bus(config: Mapping[str, str], topic: str = notify.TOPIC,
         meta = consumer.list_topics(topic, timeout=timeout).topics[topic]
         if meta.error is not None:
             raise RuntimeError(f"topic {topic}: {meta.error}")
-        ends = {}  # partition: the offset after its last message now
+        ends: dict[int, int] = {}  # partition: the offset after its last message now
         for partition in meta.partitions:
             low, high = consumer.get_watermark_offsets(TopicPartition(topic, partition), timeout=timeout)
             if high > low:
@@ -264,6 +264,7 @@ class Reconciler:
             log.info("Alertmanager has no Watchdog yet; not reconciling this round")
             return 0
         gone = self.bridge.firing_keys() - active
+        # Rebuilt from `gone` alone: a key Alertmanager has again starts over at zero.
         self._missing = {key: self._missing.get(key, 0) + 1 for key in gone}
         due = {key for key, rounds in self._missing.items() if rounds >= MISSES}
         resolved = self.bridge.resolve(due) if due else 0
@@ -275,7 +276,7 @@ class Reconciler:
         while True:
             try:
                 self.step()
-            except Exception as e:  # noqa: BLE001 - a daemon loop: Kafka or Alertmanager away, try next round
+            except Exception as e:  # a daemon loop: Kafka or Alertmanager away, try next round
                 log.warning("reconcile failed; trying again next round", error=str(e))
             time.sleep(self.every)
 
@@ -344,7 +345,8 @@ def main() -> None:
     producer = notify.Producer(config, timeout=FLUSH_SECONDS)
     bridge = Bridge(producer, link=os.environ.get("LINK", ""))
     if url := os.environ.get("ALERTMANAGER_URL", "http://kube-prometheus-stack-alertmanager.monitoring.svc:9093"):
-        reconciler = Reconciler(bridge, lambda: active_keys(url), lambda: firing_on_bus(notify.kafka_config(bootstrap)))
+        consumer_config = notify.kafka_config(bootstrap)
+        reconciler = Reconciler(bridge, lambda: active_keys(url), lambda: firing_on_bus(consumer_config))
         threading.Thread(target=reconciler.run, daemon=True, name="reconcile").start()
     server = ThreadingHTTPServer(("0.0.0.0", port), handler(bridge, _counter()))
     log.info("listening", port=port, kafka=bootstrap, topic=producer.topic)
