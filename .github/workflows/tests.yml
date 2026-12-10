@@ -1,0 +1,28 @@
+# The tests on every pull request and every push to main. The job's name,
+# "tests", is a required status check on main: a red PR can't merge
+# (homelab-context docs/delivery.md, "Checks on pull requests").
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      # Poetry and Python as the Jenkins test jobs and the images use them.
+      - run: pipx install poetry==2.1.2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: poetry
+      - run: poetry install --no-interaction --all-extras
+      - run: poetry run pytest -q
