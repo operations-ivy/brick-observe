@@ -149,7 +149,13 @@ warning, else info), the first of its node, instance, pod, workload, job or
 namespace labels as subject, its summary as text, and `alertmanager:<fingerprint>`
 as key. Repeats are dropped (only a change of state or severity goes out), and
 it answers 503 while Kafka can't take events, so Alertmanager retries.
-Settings: `KAFKA_BOOTSTRAP`, `PORT` (8080), `LINK`.
+It also resolves what Alertmanager never resolves (an alert silenced or
+inhibited after it fired, or one an earlier pod sent): on start it reads back
+from the topic what it said is firing, and every minute it resolves what
+Alertmanager no longer has active, once it's been missing two rounds in a row
+and only while Alertmanager has its Watchdog.
+Settings: `KAFKA_BOOTSTRAP`, `PORT` (8080), `LINK`, `ALERTMANAGER_URL` (empty:
+no reconciling).
 
 ## Install
 

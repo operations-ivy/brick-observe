@@ -1,7 +1,8 @@
 # Alertmanager's webhook receiver: each alert, firing and resolved, onto
 # Kafka's notifications topic (brick_observe.alertmanager). Stateless: one
-# pod; while it's away Alertmanager keeps retrying. Kafka through the
-# cluster's plain listener.
+# pod; while it's away Alertmanager keeps retrying, and on start it reads back
+# what's firing from the topic. Kafka through the cluster's plain listener;
+# Alertmanager's API to resolve what it never resolves (#5).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -67,6 +68,8 @@ spec:
           value: "kafka-kafka-bootstrap.brick-kafka.svc:9092"
         - name: LINK
           value: "https://prometheus.brick.nozdormu.cloud/alerts"
+        - name: ALERTMANAGER_URL
+          value: "http://kube-prometheus-stack-alertmanager.monitoring.svc:9093"
         readinessProbe:
           httpGet: {path: /health, port: http}
           periodSeconds: 10

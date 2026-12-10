@@ -3,6 +3,16 @@
 Semantic versioning: a metric or log field renamed or removed is a major
 version (dashboards and alerts depend on them).
 
+## 0.4.0
+
+- `brick_observe.alertmanager` reconciles (#5): a resolve Alertmanager never
+  sends (an alert silenced or inhibited after it fired) or that an earlier
+  pod can't send (it restarted) no longer leaves the alert on the bus for the
+  topic's 7 days. On start the bridge reads back from the topic what it said
+  is firing; every minute it asks Alertmanager (`ALERTMANAGER_URL`) for its
+  active alerts and resolves the rest, after two rounds missing in a row and
+  only while Alertmanager has its Watchdog.
+
 ## 0.3.0
 
 - `brick_observe.alertmanager`: the notification bus' Alertmanager bridge
