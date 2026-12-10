@@ -19,12 +19,26 @@ any alert in it changes: an alert goes on the bus only when its state or
 severity changes. That memory is the pod's own, so a restart may send each
 firing alert once more; consumers treat a repeat by key as the same alert.
 
+Some resolves never come (brick-observe#5): Alertmanager sends none for an
+alert silenced or inhibited after it fired, and a new pod can't resolve what
+an earlier one sent. So the bridge reconciles (Reconciler): on start it reads
+back from the topic what it said is firing (the newest event per key, source
+`alertmanager`), and every RECONCILE_SECONDS it asks Alertmanager which alerts
+are active (not silenced, not inhibited) and resolves the rest. Two guards
+against wiping real alerts: a round counts only when Alertmanager has
+Watchdog (a freshly restarted one has no alerts yet, and its notification log
+keeps it from sending them again for hours), and an alert is resolved only
+once it's been missing MISSES rounds in a row. A silenced alert leaves the bus;
+when the silence ends, Alertmanager notifies it again and it comes back.
+
 The answer is 200 once Kafka has the events, and 503 if it doesn't within
 FLUSH_SECONDS, so Alertmanager retries. Alertmanager's own plumbing (Watchdog,
 InfoInhibitor) is dropped here too, should a route send it.
 
 Settings, from the environment: KAFKA_BOOTSTRAP (the cluster's plain
-listener), PORT (8080), LINK (put on every event; empty for none).
+listener), PORT (8080), LINK (put on every event; empty for none),
+ALERTMANAGER_URL (whose /api/v2/alerts it reconciles against; empty turns
+reconciling off).
 """
 
 from __future__ import annotations
@@ -33,7 +47,9 @@ import json
 import os
 import re
 import threading
-from collections.abc import Mapping
+import time
+import urllib.request
+from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -51,6 +67,9 @@ WHERE = ("node", "instance", "pod", "deployment", "statefulset", "daemonset", "j
          "job", "namespace")
 SEVERITIES = {"critical": "critical", "warning": "warning"}
 FLUSH_SECONDS = 10.0
+RECONCILE_SECONDS = 60.0
+MISSES = 2  # rounds in a row an alert must be missing from Alertmanager before it's resolved
+ALWAYS_FIRING = "Watchdog"
 TEXT_LIMIT = 200
 # Where a word ends inside a CamelCase name: lower-to-upper ("yD" in
 # "ProxyDown"), or the end of a run of capitals ("UT" in "CPUThrottling").
@@ -102,11 +121,12 @@ class Undelivered(Exception):
 
 
 class Bridge:
-    """Sends a webhook payload's alerts that changed since it last saw them."""
+    """Sends a webhook payload's alerts that changed since it last saw them,
+    and resolves the ones the Reconciler finds gone."""
 
     def __init__(self, producer: notify.Producer, link: str = "", flush_seconds: float = FLUSH_SECONDS) -> None:
         self.producer, self.link, self.flush_seconds = producer, link, flush_seconds
-        self._seen: dict[str, tuple[str, str]] = {}  # key: (state, severity) last sent
+        self._firing: dict[str, notify.Event] = {}  # key: the firing event last sent
         self._lock = threading.Lock()
 
     def handle(self, payload: Mapping[str, Any]) -> dict[str, int]:
@@ -123,25 +143,141 @@ class Bridge:
                 event = to_event(alert, self.link)
                 if event is None:
                     counts["ignored"] += 1
-                elif self._seen.get(event.key) == (event.state, event.severity):
+                elif event.state == "firing" and (sent := self._firing.get(event.key)) \
+                        and sent.severity == event.severity:
                     counts["unchanged"] += 1
                 else:
                     pending.append(event)
-            failed_before = self.producer.failed
-            for event in pending:
-                self.producer.send(event)
-            left = self.producer.flush(self.flush_seconds) if pending else 0
-            if left or self.producer.failed > failed_before:
-                raise Undelivered(f"{left} still queued, {self.producer.failed - failed_before} refused")
-            for event in pending:  # remembered only once Kafka has them, so a retry resends
-                if event.state == "resolved":
-                    self._seen.pop(event.key, None)
-                else:
-                    self._seen[event.key] = (event.state, event.severity)
-                log.info("alert on the bus", kind=event.kind, subject=event.subject, state=event.state,
-                         severity=event.severity)
+            self._send(pending)
             counts["sent"] = len(pending)
         return counts
+
+    def restore(self, firing: Mapping[str, notify.Event]) -> None:
+        """What an earlier pod said is firing (read back from the topic), so it
+        can be resolved. What this pod has sent since is newer and stays."""
+        with self._lock:
+            for key, event in firing.items():
+                self._firing.setdefault(key, event)
+
+    def firing_keys(self) -> set[str]:
+        with self._lock:
+            return set(self._firing)
+
+    def resolve(self, keys: set[str]) -> int:
+        """Resolve these keys' alerts on the bus; how many went. Raises Undelivered."""
+        with self._lock:
+            pending = [self._firing[key].resolved() for key in sorted(keys & self._firing.keys())]
+            self._send(pending, why="gone from Alertmanager")
+            return len(pending)
+
+    def _send(self, pending: list[notify.Event], why: str = "") -> None:
+        """Under the lock. Remembered only once Kafka has them, so a retry resends."""
+        failed_before = self.producer.failed
+        for event in pending:
+            self.producer.send(event)
+        left = self.producer.flush(self.flush_seconds) if pending else 0
+        if left or self.producer.failed > failed_before:
+            raise Undelivered(f"{left} still queued, {self.producer.failed - failed_before} refused")
+        for event in pending:
+            if event.state == "resolved":
+                self._firing.pop(event.key, None)
+            else:
+                self._firing[event.key] = event
+            log.info("alert on the bus", kind=event.kind, subject=event.subject, state=event.state,
+                     severity=event.severity, **({"why": why} if why else {}))
+
+
+# ---------------------------------------------------------------- reconciling
+def active_keys(url: str, timeout: float = 10.0) -> set[str] | None:
+    """The bus keys of the alerts Alertmanager has active (not silenced, not
+    inhibited; unprocessed counts as active), or None while it has no
+    Watchdog: freshly restarted, it hasn't heard from Prometheus yet. Raises
+    OSError or ValueError when it can't be asked."""
+    with urllib.request.urlopen(f"{url.rstrip('/')}/api/v2/alerts?active=true", timeout=timeout) as resp:
+        alerts = json.load(resp)
+    if not isinstance(alerts, list):
+        raise ValueError("Alertmanager's alerts aren't a list")
+    if not any((a.get("labels") or {}).get("alertname") == ALWAYS_FIRING for a in alerts):
+        return None
+    return {f"{SOURCE}:{a['fingerprint']}" for a in alerts
+            if (a.get("status") or {}).get("state") != "suppressed" and a.get("fingerprint")}
+
+
+def firing_on_bus(config: Mapping[str, str], topic: str = notify.TOPIC,
+                  timeout: float = 30.0) -> dict[str, notify.Event]:
+    """This bridge's events still firing on the topic: the newest event per
+    key, source alertmanager, read from the topic's start to its end now."""
+    from confluent_kafka import OFFSET_BEGINNING, Consumer, TopicPartition
+
+    consumer = Consumer(dict(config) | {"group.id": "notify-bridge-restore", "enable.auto.commit": "false"})
+    try:
+        meta = consumer.list_topics(topic, timeout=timeout).topics[topic]
+        if meta.error is not None:
+            raise RuntimeError(f"topic {topic}: {meta.error}")
+        ends = {}  # partition: the offset after its last message now
+        for partition in meta.partitions:
+            low, high = consumer.get_watermark_offsets(TopicPartition(topic, partition), timeout=timeout)
+            if high > low:
+                ends[partition] = high
+        consumer.assign([TopicPartition(topic, p, OFFSET_BEGINNING) for p in ends])
+        newest: dict[str, notify.Event] = {}
+        deadline = time.monotonic() + timeout
+        while ends:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"topic {topic} not read to its end in {timeout:.0f} s")
+            if (message := consumer.poll(1.0)) is None:
+                continue
+            if error := message.error():
+                raise RuntimeError(str(error))
+            if message.offset() >= ends.get(message.partition(), 0) - 1:
+                ends.pop(message.partition(), None)
+            try:
+                event = notify.Event.from_json(message.value())
+            except notify.InvalidEvent:
+                continue
+            if event.source == SOURCE:
+                newest[event.key] = event
+        return {key: event for key, event in newest.items() if event.state == "firing"}
+    finally:
+        consumer.close()
+
+
+class Reconciler:
+    """Resolves on the bus what Alertmanager no longer has active. run() loops
+    for ever: start it as a daemon thread."""
+
+    def __init__(self, bridge: Bridge, active: Callable[[], set[str] | None],
+                 on_bus: Callable[[], Mapping[str, notify.Event]], every: float = RECONCILE_SECONDS) -> None:
+        self.bridge, self.active, self.on_bus, self.every = bridge, active, on_bus, every
+        self.restored = False
+        self._missing: dict[str, int] = {}  # key: rounds in a row Alertmanager hasn't had it
+
+    def step(self) -> int:
+        """One round; how many alerts it resolved. Raises what its calls raise."""
+        if not self.restored:
+            firing = self.on_bus()
+            self.bridge.restore(firing)
+            self.restored = True
+            log.info("restored from the bus", firing=len(firing))
+        active = self.active()
+        if active is None:
+            log.info("Alertmanager has no Watchdog yet; not reconciling this round")
+            return 0
+        gone = self.bridge.firing_keys() - active
+        self._missing = {key: self._missing.get(key, 0) + 1 for key in gone}
+        due = {key for key, rounds in self._missing.items() if rounds >= MISSES}
+        resolved = self.bridge.resolve(due) if due else 0
+        for key in due:
+            self._missing.pop(key, None)
+        return resolved
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.step()
+            except Exception as e:  # noqa: BLE001 - a daemon loop: Kafka or Alertmanager away, try next round
+                log.warning("reconcile failed; trying again next round", error=str(e))
+            time.sleep(self.every)
 
 
 def _counter():
@@ -207,6 +343,9 @@ def main() -> None:
     config = notify.kafka_config(bootstrap) | {"message.timeout.ms": str(int(FLUSH_SECONDS * 1000))}
     producer = notify.Producer(config, timeout=FLUSH_SECONDS)
     bridge = Bridge(producer, link=os.environ.get("LINK", ""))
+    if url := os.environ.get("ALERTMANAGER_URL", "http://kube-prometheus-stack-alertmanager.monitoring.svc:9093"):
+        reconciler = Reconciler(bridge, lambda: active_keys(url), lambda: firing_on_bus(notify.kafka_config(bootstrap)))
+        threading.Thread(target=reconciler.run, daemon=True, name="reconcile").start()
     server = ThreadingHTTPServer(("0.0.0.0", port), handler(bridge, _counter()))
     log.info("listening", port=port, kafka=bootstrap, topic=producer.topic)
     try:

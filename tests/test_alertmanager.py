@@ -1,15 +1,17 @@
 """The Alertmanager bridge: webhook alerts to bus events, de-duplicated, and
 its HTTP server against a stand-in producer."""
 
+import io
 import json
 import threading
+import types
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
 import pytest
 
-from brick_observe import alertmanager
+from brick_observe import alertmanager, notify
 from brick_observe.alertmanager import Bridge, Undelivered, kebab, to_event
 
 
@@ -134,3 +136,166 @@ def test_http(server):
     assert post(f"{base}/alertmanager", json.dumps({"alerts": [alert(fingerprint="f2")]}).encode())[0] == 503
     with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
         assert r.status == 200
+
+
+# ---------------------------------------------------------------- reconciling
+def firing_event(fingerprint, severity="warning"):
+    return to_event(alert(fingerprint=fingerprint, severity=severity))
+
+
+def reconciler(bridge, active, on_bus=dict):
+    answers = iter(active)
+    return alertmanager.Reconciler(bridge, lambda: next(answers), on_bus)
+
+
+def test_a_silenced_alert_is_resolved_after_two_rounds():
+    producer = FakeProducer()
+    bridge = Bridge(producer)
+    bridge.handle({"alerts": [alert(fingerprint="a"), alert(fingerprint="b")]})
+    rec = reconciler(bridge, [{"alertmanager:a"}, {"alertmanager:a"}, {"alertmanager:a"}])
+    assert rec.step() == 0                      # b missing once: could be a blip
+    assert rec.step() == 1                      # twice in a row: gone
+    assert producer.sent[-1].state == "resolved" and producer.sent[-1].key == "alertmanager:b"
+    assert bridge.firing_keys() == {"alertmanager:a"}
+    assert rec.step() == 0                      # resolved once, not again
+
+
+def test_a_blip_resets_the_count():
+    bridge = Bridge(FakeProducer())
+    bridge.handle({"alerts": [alert(fingerprint="a")]})
+    rec = reconciler(bridge, [set(), {"alertmanager:a"}, set()])
+    assert [rec.step() for _ in range(3)] == [0, 0, 0]
+
+
+def test_no_watchdog_means_no_round():
+    bridge = Bridge(FakeProducer())
+    bridge.handle({"alerts": [alert(fingerprint="a")]})
+    rec = reconciler(bridge, [None, None, None])
+    assert [rec.step() for _ in range(3)] == [0, 0, 0]
+    assert bridge.firing_keys() == {"alertmanager:a"}
+
+
+def test_restore_resolves_what_an_earlier_pod_sent():
+    producer = FakeProducer()
+    bridge = Bridge(producer)
+    bridge.handle({"alerts": [alert(fingerprint="a", severity="critical")]})  # this pod's: newer
+    earlier = {"alertmanager:a": firing_event("a"), "alertmanager:old": firing_event("old")}
+    rec = reconciler(bridge, [{"alertmanager:a"}, {"alertmanager:a"}], on_bus=lambda: earlier)
+    rec.step()
+    assert rec.restored and bridge.firing_keys() == {"alertmanager:a", "alertmanager:old"}
+    assert rec.step() == 1
+    assert producer.sent[-1].key == "alertmanager:old" and producer.sent[-1].state == "resolved"
+    # The repeat of this pod's critical alert is still unchanged: restore didn't overwrite it.
+    assert bridge.handle({"alerts": [alert(fingerprint="a", severity="critical")]})["unchanged"] == 1
+
+
+def test_a_failed_restore_is_tried_again():
+    calls = []
+
+    def on_bus():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("kafka away")
+        return {}
+    rec = reconciler(Bridge(FakeProducer()), [set()], on_bus=on_bus)
+    with pytest.raises(RuntimeError):
+        rec.step()
+    assert not rec.restored
+    rec.step()
+    assert rec.restored and len(calls) == 2
+
+
+def test_an_undelivered_resolve_stays_firing():
+    producer = FakeProducer()
+    bridge = Bridge(producer)
+    bridge.handle({"alerts": [alert(fingerprint="a")]})
+    producer.left = 1
+    with pytest.raises(Undelivered):
+        bridge.resolve({"alertmanager:a"})
+    assert bridge.firing_keys() == {"alertmanager:a"}
+    producer.left = 0
+    assert bridge.resolve({"alertmanager:a", "alertmanager:unknown"}) == 1
+
+
+def am_alert(name, fingerprint, state="active"):
+    return {"labels": {"alertname": name}, "fingerprint": fingerprint, "status": {"state": state}}
+
+
+def serve_json(monkeypatch, body):
+    seen = []
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def urlopen(url, timeout):
+        seen.append(url)
+        return Resp(json.dumps(body).encode())
+    monkeypatch.setattr(alertmanager.urllib.request, "urlopen", urlopen)
+    return seen
+
+
+def test_active_keys(monkeypatch):
+    seen = serve_json(monkeypatch, [am_alert("Watchdog", "w"), am_alert("A", "a"),
+                                    am_alert("B", "b", "suppressed"), am_alert("C", "c", "unprocessed")])
+    assert alertmanager.active_keys("http://am:9093/") == {"alertmanager:w", "alertmanager:a", "alertmanager:c"}
+    assert seen == ["http://am:9093/api/v2/alerts?active=true"]
+
+
+def test_active_keys_without_watchdog_is_none(monkeypatch):
+    serve_json(monkeypatch, [am_alert("A", "a")])
+    assert alertmanager.active_keys("http://am:9093") is None
+    serve_json(monkeypatch, {"not": "a list"})
+    with pytest.raises(ValueError):
+        alertmanager.active_keys("http://am:9093")
+
+
+class FakeMessage:
+    def __init__(self, partition, offset, value):
+        self._p, self._o, self._v = partition, offset, value
+
+    def error(self):
+        return None
+
+    def partition(self):
+        return self._p
+
+    def offset(self):
+        return self._o
+
+    def value(self):
+        return self._v
+
+
+def test_firing_on_bus(monkeypatch):
+    confluent_kafka = pytest.importorskip("confluent_kafka")
+    other = notify.Event(source="brick-status", kind="board.check", severity="warning", subject="x", text="t")
+    values = [firing_event("a").to_json(), firing_event("b").to_json(), b"not json",
+              other.to_json(), firing_event("a").resolved().to_json()]
+    messages = [FakeMessage(0, i, v) for i, v in enumerate(values)]
+
+    class FakeConsumer:
+        def __init__(self, config):
+            assert config["enable.auto.commit"] == "false"
+            self.closed = False
+
+        def list_topics(self, topic, timeout):
+            return types.SimpleNamespace(topics={topic: types.SimpleNamespace(error=None, partitions={0: None})})
+
+        def get_watermark_offsets(self, tp, timeout):
+            return 0, len(messages)
+
+        def assign(self, parts):
+            assert [p.partition for p in parts] == [0]
+
+        def poll(self, timeout):
+            return messages.pop(0) if messages else None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(confluent_kafka, "Consumer", FakeConsumer)
+    assert set(alertmanager.firing_on_bus({"bootstrap.servers": "k:9092"})) == {"alertmanager:b"}
