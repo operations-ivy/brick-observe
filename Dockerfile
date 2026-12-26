@@ -7,7 +7,7 @@
 # The base image is pinned by digest and dependencies come from poetry.lock
 # (the kafka and metrics extras). Bump the base deliberately, with the digest from:
 #   docker buildx imagetools inspect python:3.11-slim-bookworm
-ARG PYTHON=python:3.11-slim-bookworm@sha256:a36c24f9cbdf4fd0f52d67f0823eeac19c2028c637cecc392d97f980d4fec56b
+ARG PYTHON=python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254
 
 # Poetry installs the locked dependencies into /venv; only /venv is kept.
 FROM ${PYTHON} AS deps
